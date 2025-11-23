@@ -11,9 +11,6 @@ import (
 	"github.com/dtrzhetsynskyi/ipcounter/internal/bitset"
 )
 
-// total number of IPv4 addresses
-const ipv4Space = uint64(1) << 32
-
 // CountUniqueIPv4 reads IPv4 addresses from r (one per line) and returns
 // the number of distinct addresses encountered.
 //
@@ -24,16 +21,16 @@ const ipv4Space = uint64(1) << 32
 //   - Lines are parsed using a zero-allocation byte scanner.
 //
 // Lines that cannot be parsed as valid IPv4 addresses cause an error.
-func CountUniqueIPv4(r io.Reader) (uint64, error) {
+func CountUniqueIPv4Linear(r io.Reader, bufferSize int) (uint64, error) {
 	var count uint64
 
 	// Allocate a bitset large enough to represent every possible IPv4 address.
 	// Each bit corresponds to a uint32 IP after conversion.
-	set := bitset.New(ipv4Space)
+	set := bitset.New(uint64(1) << 32)
 
 	// 1 MiB read buffer—large enough to reduce syscall overhead without
 	// wasting memory. IP lines are tiny, so this fits thousands of them per read.
-	br := bufio.NewReaderSize(r, 1<<20)
+	br := bufio.NewReaderSize(r, bufferSize)
 
 	for {
 		// ReadSlice returns a line ending in '\n'. It reuses the internal buffer
@@ -64,8 +61,7 @@ func CountUniqueIPv4(r io.Reader) (uint64, error) {
 				}
 
 				// Convert to bitset index and update if unseen.
-				if !set.Test(uint64(ip)) {
-					set.Set(uint64(ip))
+				if set.TestAndSet(uint64(ip)) {
 					count++
 				}
 			}

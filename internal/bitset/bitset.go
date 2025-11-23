@@ -1,25 +1,29 @@
 // Package bitset implements a compact fixed-size bitmap using a slice of
-// 64-bit words. It provides efficient O(1) Test and Set operations.
+// 64-bit words. It provides efficient O(1) bit operations and includes both
+// single-threaded and concurrent-safe "test-and-set" primitives.
 //
 // This implementation is generic and does not assume any domain-specific
-// interpretation of the bit indices.
+// meaning of bit positions. The caller supplies the maximum number of bits
+// to allocate.
 package bitset
+
+import "sync/atomic"
 
 const wordSize = uint64(64)
 
-// BitSet represents a bitmap of a fixed number of bits.
-// Bits are indexed in the range [0, length).
+// BitSet represents a fixed-size bitmap storing `length` bits.
+// Bits are indexed in the range [0, length). The bitmap is backed by a
+// slice of uint64 where each element stores 64 bits.
 type BitSet struct {
-	length uint64   // number of available bits
-	set    []uint64 // backing storage, 64 bits per element
+	length uint64   // number of bits addressable by this BitSet
+	set    []uint64 // underlying storage, 64 bits per element
 }
 
-// New creates a new BitSet capable of storing `length` bits.
-// All bits are initially unset.
-//
-// The size is fixed: attempts to access indices >= length are ignored.
+// New allocates a BitSet capable of storing `length` bits. All bits are
+// initially zero (unset). The BitSet is fixed in size; attempts to access
+// indices >= length are silently ignored.
 func New(length uint64) *BitSet {
-	// Round up to the nearest whole word.
+	// Compute number of 64-bit words required, rounding up.
 	words := int((length + wordSize - 1) / wordSize)
 
 	return &BitSet{
@@ -28,26 +32,76 @@ func New(length uint64) *BitSet {
 	}
 }
 
-// Test reports whether bit i is set.
-// Out-of-range indices return false.
-func (b *BitSet) Test(i uint64) bool {
+// TestAndSet sets bit i if it is currently unset and reports whether the bit
+// transitioned from 0 to 1.
+//
+// This variant is optimized for single-threaded usage and performs no atomic
+// operations. It MUST NOT be called concurrently from multiple goroutines.
+//
+//	Returns true  → bit was 0 and is now set.
+//	Returns false → bit was already 1.
+//
+// If i >= length, the function returns false and performs no action.
+func (b *BitSet) TestAndSet(i uint64) bool {
 	if i >= b.length {
 		return false
 	}
+
 	word := i / wordSize
 	bit := i % wordSize
 	mask := uint64(1) << bit
-	return b.set[int(word)]&mask != 0
+
+	w := &b.set[int(word)]
+	if *w&mask != 0 {
+		// Bit already set.
+		return false
+	}
+
+	// Set bit from 0 → 1.
+	*w |= mask
+	return true
 }
 
-// Set marks bit i as set.
-// If i is out of range, Set silently does nothing.
-func (b *BitSet) Set(i uint64) {
+// TestAndSetAtomic is a concurrent-safe version of TestAndSet. It performs
+// the same logical operation—set bit i if it was previously unset—but does so
+// using atomic CAS loops to ensure correctness under concurrent updates.
+//
+// This version MAY be safely called by multiple goroutines in parallel.
+//
+//	Returns true  → bit was 0 and is now atomically set.
+//	Returns false → bit was already 1.
+//
+// If i >= length, the function returns false and performs no action.
+//
+// The function uses a standard lock-free pattern:
+//  1. Load old 64-bit word.
+//  2. Check whether the target bit is already set.
+//  3. Attempt CAS(old → old|mask).
+//  4. Retry if another goroutine modified the word concurrently.
+func (b *BitSet) TestAndSetAtomic(i uint64) bool {
 	if i >= b.length {
-		return
+		return false
 	}
+
 	word := i / wordSize
 	bit := i % wordSize
 	mask := uint64(1) << bit
-	b.set[int(word)] |= mask
+
+	ptr := &b.set[int(word)]
+
+	for {
+		old := atomic.LoadUint64(ptr)
+
+		// Already set: nothing to do.
+		if old&mask != 0 {
+			return false
+		}
+
+		// Attempt to set the bit. If CAS succeeds, we've set it exactly once.
+		if atomic.CompareAndSwapUint64(ptr, old, old|mask) {
+			return true
+		}
+
+		// CAS failed — another goroutine won the race. Retry with a fresh load.
+	}
 }
