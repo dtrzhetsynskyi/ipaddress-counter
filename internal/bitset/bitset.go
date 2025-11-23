@@ -1,22 +1,26 @@
-// Package bitset provides a simple implementation of bitsets using slice of 64bit words
+// Package bitset implements a compact fixed-size bitmap using a slice of
+// 64-bit words. It provides efficient O(1) Test and Set operations.
+//
+// This implementation is generic and does not assume any domain-specific
+// interpretation of the bit indices.
 package bitset
 
 const wordSize = uint64(64)
 
-// BitSet represents a fixed-size bitmap storing length bits.
-// Bits are addressed by index in the range [0, length).
+// BitSet represents a bitmap of a fixed number of bits.
+// Bits are indexed in the range [0, length).
 type BitSet struct {
-	length uint64
-	set    []uint64
+	length uint64   // number of available bits
+	set    []uint64 // backing storage, 64 bits per element
 }
 
-// New returns a BitSet large enough to store length bits.
+// New creates a new BitSet capable of storing `length` bits.
 // All bits are initially unset.
 //
-// The BitSet is fixed in size; attempts to Set or Test bits
-// outside the range [0, length) are ignored.
+// The size is fixed: attempts to access indices >= length are ignored.
 func New(length uint64) *BitSet {
-	words := int(length/wordSize + 1)
+	// Round up to the nearest whole word.
+	words := int((length + wordSize - 1) / wordSize)
 
 	return &BitSet{
 		length: length,
@@ -25,29 +29,25 @@ func New(length uint64) *BitSet {
 }
 
 // Test reports whether bit i is set.
-// If i is outside the valid range, Test returns false.
+// Out-of-range indices return false.
 func (b *BitSet) Test(i uint64) bool {
 	if i >= b.length {
 		return false
 	}
-
 	word := i / wordSize
 	bit := i % wordSize
 	mask := uint64(1) << bit
-
 	return b.set[int(word)]&mask != 0
 }
 
-// Set marks bit i as present in the BitSet.
-// If i is outside the valid range, Set does nothing.
+// Set marks bit i as set.
+// If i is out of range, Set silently does nothing.
 func (b *BitSet) Set(i uint64) {
 	if i >= b.length {
 		return
 	}
-
 	word := i / wordSize
 	bit := i % wordSize
 	mask := uint64(1) << bit
-
 	b.set[int(word)] |= mask
 }

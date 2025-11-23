@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/dtrzhetsynskyi/ipcounter/internal/ip"
+	"github.com/dtrzhetsynskyi/ipcounter/internal/ipv4"
 )
 
 func main() {
@@ -26,7 +26,7 @@ func main() {
 		defer r.Close()
 	}
 
-	count, err := ip.CountUniqueIPv4(r)
+	count, err := ipv4.CountUniqueIPv4(r)
 	if err != nil {
 		log.Fatal(err)
 	}
