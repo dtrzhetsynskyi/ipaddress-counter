@@ -22,7 +22,7 @@ lint:
 	golangci-lint run
 
 test:
-	go test ./...
+	go test ./... -race -v
 
 tidy:
 	go mod tidy
