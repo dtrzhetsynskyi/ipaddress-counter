@@ -37,3 +37,31 @@ func TestBitSetAtomic(t *testing.T) {
 		t.Fatal("bit should remain set")
 	}
 }
+
+func BenchmarkBitSetTestAndSetAtomic(b *testing.B) {
+	b.ReportAllocs()
+
+	const size = 1 << 20 // 1M bits
+	bs := NewBitset(size)
+	index := uint64(123456)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = bs.TestAndSetAtomic(index)
+	}
+}
+
+func BenchmarkBitSetTestAndSetAtomicParallel(b *testing.B) {
+	b.ReportAllocs()
+
+	const size = 1 << 20
+	bs := NewBitset(size)
+	index := uint64(123456)
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = bs.TestAndSetAtomic(index)
+		}
+	})
+}

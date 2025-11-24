@@ -39,3 +39,24 @@ func TestParseIPv4Invalid(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkParseIPv4(b *testing.B) {
+	b.ReportAllocs()
+
+	inputs := [][]byte{
+		[]byte("192.168.1.1"),
+		[]byte("10.0.0.1"),
+		[]byte("172.16.0.1"),
+		[]byte("255.255.255.255"),
+		[]byte("0.0.0.0"),
+		[]byte("127.0.0.1"),
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ip := inputs[i%len(inputs)]
+		if _, err := ParseIPv4(ip); err != nil {
+			b.Fatalf("unexpected error: %v", err)
+		}
+	}
+}

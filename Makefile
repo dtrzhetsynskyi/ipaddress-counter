@@ -24,6 +24,9 @@ lint:
 test:
 	go test ./... -race -v
 
+benchmark:
+	go test -bench=. -benchmem ./...
+
 tidy:
 	go mod tidy
 
