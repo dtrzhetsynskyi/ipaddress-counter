@@ -12,125 +12,198 @@ import (
 	"github.com/dtrzhetsynskyi/ipcounter/internal/bitset"
 )
 
-// CountUniqueIPv4Parallel counts unique IPv4 addresses in the file referenced
-// by f using multiple workers. The file is split into byte ranges (chunks),
-// and each worker parses its own chunk in parallel.
-//
-// Each worker:
-//   - reads from its own section of the file (using SectionReader),
-//   - discards any partial line at the start (except worker 0),
-//   - parses complete lines as IPv4 addresses,
-//   - updates a shared bitset using atomic TestAndSet.
-//
-// The function assumes one IPv4 address per line in dotted-decimal notation.
-// The file must be seekable (i.e. *os.File). The caller is responsible for
-// opening and closing the file.
-func CountUniqueIPv4Parallel(f *os.File, numWorkers int, bufferSize int) (uint64, error) {
+// ParallelCounter implements a parallel algorithm for counting unique IPv4
+// addresses in a file. The file is divided into byte ranges ("chunks"),
+// and each worker processes one chunk independently. All workers update a
+// single shared bitset using atomic operations.
+type ParallelCounter struct {
+	// NumWorkers specifies how many workers (goroutines) to spawn.
+	// If <= 0, the constructor automatically falls back to GOMAXPROCS(0).
+	NumWorkers int
+
+	// BufferSize is the size of the buffered reader each worker uses.
+	// If <= 0, the constructor assigns a default (64 KiB).
+	BufferSize int
+}
+
+// fileChunk describes a byte range [start, end) assigned to a single worker.
+// Chunks are guaranteed to start and end on line boundaries so that no line
+// spans multiple chunks.
+type fileChunk struct {
+	i     int   // index of the worker responsible for this chunk (for error reporting)
+	start int64 // inclusive starting byte offset
+	end   int64 // exclusive ending byte offset
+}
+
+// processedFileChunk holds the result of processing one fileChunk:
+// the count of new unique IPs seen in that chunk, and an error if one occurred.
+type processedFileChunk struct {
+	count uint64
+	err   error
+}
+
+// NewParallelCounter constructs a ParallelCounter with validated worker count
+// and buffer size. This ensures safe defaults even if callers pass invalid values.
+func NewParallelCounter(numWorkers, bufferSize int) *ParallelCounter {
 	if numWorkers <= 0 {
 		numWorkers = runtime.GOMAXPROCS(0)
-		if numWorkers < 1 {
-			numWorkers = 1
-		}
+	}
+
+	if bufferSize <= 0 {
+		bufferSize = 64 * 1024
+	}
+
+	return &ParallelCounter{
+		NumWorkers: numWorkers,
+		BufferSize: bufferSize,
+	}
+}
+
+// CountUniqueIPv4InFile is the main entry point. It computes file chunks
+// (aligned to line boundaries) and processes them concurrently, returning
+// the number of unique IPv4 addresses across the entire file.
+func (c *ParallelCounter) CountUniqueIPv4InFile(f *os.File) (uint64, error) {
+	fileChunks, err := c.computeFileChunks(f)
+	if err != nil {
+		return 0, err
+	}
+
+	count, err := c.processFileChunks(f, fileChunks)
+	if err != nil {
+		return 0, err
+	}
+
+	return count, nil
+}
+
+// computeFileChunks divides the file into NumWorkers contiguous byte ranges.
+// To avoid splitting lines, each chunk boundary is adjusted to land exactly
+// after the next newline ('\n') character. This ensures each worker always
+// processes complete lines without overlap or gaps.
+func (c *ParallelCounter) computeFileChunks(f *os.File) ([]fileChunk, error) {
+	if c.NumWorkers < 1 {
+		return nil, fmt.Errorf("numWorkers must be >= 1")
 	}
 
 	info, err := f.Stat()
 	if err != nil {
-		return 0, fmt.Errorf("stat file: %w", err)
+		return []fileChunk{}, fmt.Errorf("stat file: %w", err)
 	}
+
 	size := info.Size()
 	if size == 0 {
+		// Empty file → no chunks, no work to do.
+		return []fileChunk{}, nil
+	}
+
+	chunks := make([]fileChunk, c.NumWorkers)
+	base := size / int64(c.NumWorkers)
+
+	var offset int64
+
+	for i := range c.NumWorkers {
+		start := offset
+		var end int64
+
+		if i == c.NumWorkers-1 {
+			// Last worker consumes everything remaining.
+			end = size
+		} else {
+			// Calculate a tentative boundary based purely on byte size.
+			tentativeEnd := min(start+base, size)
+
+			// From the tentative boundary, scan forward until the end of the line
+			// so chunk boundaries always fall at a newline.
+			sr := io.NewSectionReader(f, tentativeEnd, size-tentativeEnd)
+			br := bufio.NewReaderSize(sr, 64*1024)
+
+			line, err := br.ReadBytes('\n')
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("computeChunks: %w", err)
+			}
+
+			// Extend end to include the remainder of the current line.
+			end = min(tentativeEnd+int64(len(line)), size)
+		}
+
+		chunks[i] = fileChunk{
+			i:     i,
+			start: start,
+			end:   end,
+		}
+		offset = end
+	}
+
+	return chunks, nil
+}
+
+// processFileChunks launches one goroutine per chunk to process its assigned
+// section of the file. All workers share a single bitset, which must support
+// atomic bit-setting. Once all workers complete, their individual results are
+// aggregated into the final unique count.
+func (c *ParallelCounter) processFileChunks(f *os.File, chunks []fileChunk) (uint64, error) {
+	if len(chunks) == 0 {
 		return 0, nil
 	}
 
-	// Global bitset shared by all workers. Each worker uses atomic updates,
-	// so no additional synchronization is required around the bitset.
-	set := bitset.New(uint64(1) << 32)
+	processedChunks := make([]processedFileChunk, len(chunks))
 
-	type workerResult struct {
-		count uint64
-		err   error
-	}
-
-	results := make([]workerResult, numWorkers)
+	// Global bitset shared safely across all workers.
+	set := bitset.New(bitset.IPv4Cardinality)
 
 	var wg sync.WaitGroup
-	wg.Add(numWorkers)
+	wg.Add(len(chunks))
 
-	chunkSize := size / int64(numWorkers)
+	for i, ch := range chunks {
+		ch.i = i
 
-	for i := 0; i < numWorkers; i++ {
-		i := i // capture loop variable
-
-		start := int64(i) * chunkSize
-		end := start + chunkSize
-		if i == numWorkers-1 {
-			// Last worker takes any remainder.
-			end = size
-		}
-
-		go func(idx int, start, end int64) {
+		go func(i int, ch fileChunk) {
 			defer wg.Done()
 
-			count, err := processChunk(f, set, idx, start, end, bufferSize)
-			results[idx] = workerResult{
+			count, err := c.processFileChunk(f, set, ch)
+			processedChunks[i] = processedFileChunk{
 				count: count,
 				err:   err,
 			}
-		}(i, start, end)
+		}(i, ch)
 	}
 
 	wg.Wait()
 
-	var total uint64
-	for _, res := range results {
+	// Aggregate counts unless a worker encountered an error.
+	var uniqueCount uint64
+	for _, res := range processedChunks {
 		if res.err != nil {
 			return 0, res.err
 		}
-		total += res.count
+		uniqueCount += res.count
 	}
 
-	return total, nil
+	return uniqueCount, nil
 }
 
-// processChunk processes a byte range [start, end) of the file.
-//
-// It uses a SectionReader to confine reads to that range. For workers
-// with idx > 0, the first line in the chunk may start in the middle of
-// a line from the previous chunk; in that case we read and discard up to
-// the next newline so that only one worker processes each full line.
-//
-// The last partial line in a chunk (one that reaches EOF of the section
-// without a newline) is also discarded; it will be completed and fully
-// handled by the next worker.
-func processChunk(r io.ReaderAt, set *bitset.BitSet, idx int, start, end int64, bufferSize int) (uint64, error) {
-	length := end - start
+// processFileChunk reads and processes only the byte range assigned to this chunk.
+// It uses an io.SectionReader to ensure the worker can neither read before 'start'
+// nor beyond 'end'. Each line is parsed as an IPv4 address, and the address is
+// added to the shared atomic bitset. The worker returns the count of *new* unique
+// addresses discovered in its chunk.
+func (c *ParallelCounter) processFileChunk(r io.ReaderAt, set *bitset.BitSet, ch fileChunk) (uint64, error) {
+	var count uint64
+
+	length := ch.end - ch.start
 	if length <= 0 {
 		return 0, nil
 	}
 
-	section := io.NewSectionReader(r, start, length)
-	br := bufio.NewReaderSize(section, bufferSize)
-
-	var count uint64
-
-	// If this is not the first chunk, discard the first (possibly partial) line
-	// so that only the preceding chunk's worker processes it fully.
-	if idx > 0 {
-		_, err := br.ReadBytes('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return 0, fmt.Errorf("worker %d: discard first line: %w", idx, err)
-		}
-		// If EOF here, this chunk has no complete lines.
-		if errors.Is(err, io.EOF) {
-			return 0, nil
-		}
-	}
+	// Limit reads strictly to [start, end).
+	section := io.NewSectionReader(r, ch.start, length)
+	br := bufio.NewReaderSize(section, c.BufferSize)
 
 	for {
 		line, err := br.ReadBytes('\n')
 
 		if len(line) > 0 {
-			// Trim trailing newline characters without allocation.
+			// Remove trailing newline and optional CR without extra allocation.
 			n := len(line)
 			if n > 0 && line[n-1] == '\n' {
 				n--
@@ -140,30 +213,25 @@ func processChunk(r io.ReaderAt, set *bitset.BitSet, idx int, start, end int64, 
 			}
 
 			if n > 0 {
-				trimmed := line[:n]
+				trimmedLine := line[:n]
 
-				// If we hit EOF on the section and there was no newline,
-				// this is a partial line that belongs to the next chunk.
-				if errors.Is(err, io.EOF) && line[len(line)-1] != '\n' {
-					// Discard partial line.
-				} else {
-					ip, perr := ParseIPv4Bytes(trimmed)
-					if perr != nil {
-						return 0, fmt.Errorf("worker %d: invalid IP %q: %w", idx, string(trimmed), perr)
-					}
+				parsedIP, err := ParseIPv4Bytes(trimmedLine)
+				if err != nil {
+					continue
+				}
 
-					if set.TestAndSetAtomic(uint64(ip)) {
-						count++
-					}
+				// Increment count only if this address has not been seen before.
+				if set.TestAndSetAtomic(uint64(parsedIP)) {
+					count++
 				}
 			}
 		}
 
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				break
+				break // normal completion for this chunk
 			}
-			return 0, fmt.Errorf("worker %d: read error: %w", idx, err)
+			return 0, fmt.Errorf("worker %d: read error: %w", ch.i, err)
 		}
 	}
 

@@ -7,9 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/dtrzhetsynskyi/ipcounter/internal/bitset"
 )
+
+type LinearCounter struct {
+	BufferSize int
+}
+
+func NewLinearCounter(bufferSize int) *LinearCounter {
+	if bufferSize <= 0 {
+		bufferSize = 64 * 1024
+	}
+
+	return &LinearCounter{
+		BufferSize: bufferSize,
+	}
+}
 
 // CountUniqueIPv4 reads IPv4 addresses from r (one per line) and returns
 // the number of distinct addresses encountered.
@@ -21,16 +36,16 @@ import (
 //   - Lines are parsed using a zero-allocation byte scanner.
 //
 // Lines that cannot be parsed as valid IPv4 addresses cause an error.
-func CountUniqueIPv4Linear(r io.Reader, bufferSize int) (uint64, error) {
+func (c *LinearCounter) CountUniqueIPv4InFile(f *os.File) (uint64, error) {
 	var count uint64
 
 	// Allocate a bitset large enough to represent every possible IPv4 address.
 	// Each bit corresponds to a uint32 IP after conversion.
-	set := bitset.New(uint64(1) << 32)
+	set := bitset.New(bitset.IPv4Cardinality)
 
 	// 1 MiB read buffer—large enough to reduce syscall overhead without
 	// wasting memory. IP lines are tiny, so this fits thousands of them per read.
-	br := bufio.NewReaderSize(r, bufferSize)
+	br := bufio.NewReaderSize(f, c.BufferSize)
 
 	for {
 		// ReadSlice returns a line ending in '\n'. It reuses the internal buffer
@@ -55,13 +70,13 @@ func CountUniqueIPv4Linear(r io.Reader, bufferSize int) (uint64, error) {
 
 			// Skip empty lines.
 			if n > 0 {
-				ip, perr := ParseIPv4Bytes(line[:n])
-				if perr != nil {
-					return 0, fmt.Errorf("invalid IP %q: %w", string(line[:n]), perr)
+				parsedIP, err := ParseIPv4Bytes(line[:n])
+				if err != nil {
+					continue
 				}
 
 				// Convert to bitset index and update if unseen.
-				if set.TestAndSet(uint64(ip)) {
+				if set.TestAndSet(uint64(parsedIP)) {
 					count++
 				}
 			}

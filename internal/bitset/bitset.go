@@ -9,7 +9,10 @@ package bitset
 
 import "sync/atomic"
 
-const wordSize = uint64(64)
+const (
+	WordSize        = uint64(64)
+	IPv4Cardinality = uint64(1) << 32
+)
 
 // BitSet represents a fixed-size bitmap storing `length` bits.
 // Bits are indexed in the range [0, length). The bitmap is backed by a
@@ -24,7 +27,7 @@ type BitSet struct {
 // indices >= length are silently ignored.
 func New(length uint64) *BitSet {
 	// Compute number of 64-bit words required, rounding up.
-	words := int((length + wordSize - 1) / wordSize)
+	words := int((length + WordSize - 1) / WordSize)
 
 	return &BitSet{
 		length: length,
@@ -47,8 +50,8 @@ func (b *BitSet) TestAndSet(i uint64) bool {
 		return false
 	}
 
-	word := i / wordSize
-	bit := i % wordSize
+	word := i / WordSize
+	bit := i % WordSize
 	mask := uint64(1) << bit
 
 	w := &b.set[int(word)]
@@ -83,8 +86,8 @@ func (b *BitSet) TestAndSetAtomic(i uint64) bool {
 		return false
 	}
 
-	word := i / wordSize
-	bit := i % wordSize
+	word := i / WordSize
+	bit := i % WordSize
 	mask := uint64(1) << bit
 
 	ptr := &b.set[int(word)]
