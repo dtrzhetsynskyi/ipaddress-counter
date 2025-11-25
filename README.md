@@ -1,5 +1,10 @@
 # Unique IPv4 Counter
 
+![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?logo=go)
+![Build](https://img.shields.io/badge/Build-Passing-brightgreen)
+![License](https://img.shields.io/badge/License-MIT-blue)
+![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
+
 ## Problem statement
 There is a txt file with ipv4 addresses, each line contains a single IPv4 address in dotted-decimal notation. Calculate the number of unique addresses. The file may be large in size.
 
